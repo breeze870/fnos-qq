@@ -1,5 +1,5 @@
 appname = fnos-qq
-version = 0.1.0
+version = 0.1.1
 display_name = QQ
 desc = 在飞牛桌面运行 Linux QQ，点击账号图标切换独立桌面。
 platform = x86

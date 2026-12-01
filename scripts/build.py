@@ -87,7 +87,7 @@ def build(fnpack, cache, out):
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         package = work / "fnos-qq"
-        shutil.copytree(ROOT / "package", package)
+        shutil.copytree(ROOT / "package", package, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
             archives = pool.map(lambda pkg: download(pkg, cache), packages)
             for pkg, archive in zip(packages, archives):

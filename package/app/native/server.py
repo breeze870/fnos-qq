@@ -18,6 +18,7 @@ STATE.mkdir(mode=0o700, exist_ok=True)
 SOCKET = Path(os.environ["TRIM_APPDEST"]) / "app.sock"
 runtime_dirs = {}
 INDEX = STATE / "accounts.json"
+SEQUENCE = STATE / "next-id"
 CSRF = secrets.token_hex(24)
 accounts = {}
 children = {}
@@ -28,6 +29,41 @@ def save():
     tmp = INDEX.with_suffix(".tmp")
     tmp.write_text(json.dumps(accounts, ensure_ascii=False))
     tmp.replace(INDEX)
+
+
+def reserve_id():
+    key = int(SEQUENCE.read_text())
+    write_next_id(key + 1)
+    return str(key)
+
+
+def write_next_id(number):
+    tmp = SEQUENCE.with_suffix(".tmp")
+    tmp.write_text(str(number))
+    tmp.replace(SEQUENCE)
+
+
+async def delete_profile(key):
+    # Persist intent before touching the profile. Resume interrupted deletions at boot.
+    before = accounts[key]
+    accounts[key] = dict(before, running=False, deleting=True)
+    try:
+        save()
+    except OSError:
+        accounts[key] = before
+        raise
+    await stop(key)
+    home = STATE / ("slot" + key)
+    if home.is_symlink():
+        home.unlink()
+    elif home.exists():
+        await asyncio.to_thread(shutil.rmtree, home)
+    pending = accounts.pop(key)
+    try:
+        save()
+    except OSError:
+        accounts[key] = pending
+        raise
 
 
 async def stop(key):
@@ -78,6 +114,8 @@ async def guard(req, handler):
 
 
 def state(key):
+    if accounts.get(key, {}).get("deleting"):
+        return "待删除"
     p = children.get(key)
     if not p or p.returncode is not None:
         return "已停止"
@@ -101,20 +139,25 @@ async def control(req):
         async with lock:
             op = data.get("action")
             if op == "add":
-                key = str(max(map(int,accounts),default=0)+1)
+                key = reserve_id()
                 accounts[key] = {"name": "账号 " + str(int(key)+1), "running": True}
                 save()
                 await start(key)
             else:
                 key = data.get("id")
-                if key not in accounts or op not in ("start","stop"):
+                if not isinstance(key, str) or key not in accounts or op not in ("start", "stop", "delete"):
                     raise ValueError("未知的账号操作")
-                accounts[key]["running"] = op == "start"
-                save()
-                if op == "start":
-                    await start(key)
+                if op == "delete":
+                    await delete_profile(key)
+                elif accounts[key].get("deleting"):
+                    raise ValueError("请先完成删除")
                 else:
-                    await stop(key)
+                    accounts[key]["running"] = op == "start"
+                    save()
+                    if op == "start":
+                        await start(key)
+                    else:
+                        await stop(key)
         await channel.send_json({"id":key})
     except (OSError, ValueError, subprocess.CalledProcessError, asyncio.TimeoutError):
         await channel.send_json({"error":"桌面操作未完成，请刷新账号列表。"})
@@ -175,8 +218,19 @@ async def boot(app):
     else:
         accounts["0"] = {"name":"账号 1","running":True}
         save()
-    for key, row in accounts.items():
-        if row["running"]:
+    if any(not key.isascii() or not key.isdecimal() for key in accounts):
+        raise ValueError("账号索引包含无效编号")
+    minimum = max(map(int, accounts), default=-1) + 1
+    if not SEQUENCE.exists() or int(SEQUENCE.read_text()) < minimum:
+        write_next_id(minimum)
+    for key, row in list(accounts.items()):
+        if row.get("deleting"):
+            try:
+                await delete_profile(key)
+            except OSError:
+                # Keep the row available for a manual retry.
+                continue
+        elif row["running"]:
             await start(key)
 
 
