@@ -3,6 +3,10 @@ name: Build and release FPK
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
+    paths:
+      - 'package/manifest'
     tags:
       - 'v*'
 
@@ -47,7 +51,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[release-fpk]'))
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -61,10 +65,24 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          FPK_VERSION: ${{ needs.build.outputs.version }}
         working-directory: dist
         run: |
           sha256sum -c *.sha256
-          gh release create "$GITHUB_REF_NAME" *.fpk *.sha256 \
-            --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "QQ $GITHUB_REF_NAME" \
+          tag="v$FPK_VERSION"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            target=(--verify-tag)
+          else
+            existing=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .ref")
+            if [[ -n "$existing" ]]; then
+              resolved=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+              [[ "$resolved" == "$GITHUB_SHA" ]] || { echo "Tag $tag points to $resolved" >&2; exit 1; }
+              target=(--verify-tag)
+            else
+              target=(--target "$GITHUB_SHA")
+            fi
+          fi
+          gh release create "$tag" *.fpk *.sha256 \
+            --repo "$GITHUB_REPOSITORY" "${target[@]}" \
+            --title "QQ $tag" \
             --notes "适用于 x86-64 飞牛 NAS。手动安装 FPK 后，在 QQ 中选择腾讯 Linux QQ 的 amd64 .deb。"

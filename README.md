@@ -32,6 +32,6 @@ python3 scripts/build.py --fnpack /path/to/fnpack
 
 ## 发布
 
-GitHub Actions 支持在 Actions 页面手动构建并下载产物。正式发布时，先更新 `package/manifest` 中的版本，提交到主分支，再推送同版本的标签，例如 `v0.1.0`。工作流会检查标签和清单版本是否一致，构建 amd64 FPK，并将安装包和 SHA-256 校验文件附加到对应的 GitHub Release。
+GitHub Actions 支持在 Actions 页面手动构建并下载产物。正式发布时，先更新 `package/manifest` 中的版本，提交到主分支，再推送同版本的标签，例如 `v0.1.0`。也可以在主分支更新清单时，在提交消息中加入 `[release-fpk]`，由工作流为该提交创建同版本标签。工作流会检查版本，构建 amd64 FPK，并将安装包和 SHA-256 校验文件附加到对应的 GitHub Release。
 
 QQ 名称、图标和客户端归腾讯所有。本项目由社区维护。
