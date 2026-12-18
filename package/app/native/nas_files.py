@@ -39,7 +39,8 @@ def parts(path):
 def directory(root, names):
     if not isinstance(root, str) or root not in {str(i) for i in range(len(ROOTS))}:
         raise ValueError("请选择已授权的文件夹")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    # fd-relative traversal needs search permission, not directory listing.
+    flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open("/", flags)
     try:
         for name in (*ROOTS[int(root)].parts[1:], *names):

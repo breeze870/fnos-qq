@@ -81,7 +81,7 @@ window.addEventListener('message', async event => {
     if (!res.ok) throw Error(entry.error || '无法读取文件');
     if (serial === nativeSequence) chooseNas(entry);
   } catch (error) {
-    if (serial === nativeSequence) statusBox.textContent = error.message + ' 可给 QQ 授权该目录后重开应用，或使用电脑上传。';
+    if (serial === nativeSequence) statusBox.textContent = error.message;
   }
 });
 function transfer(selected) {

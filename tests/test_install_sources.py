@@ -62,6 +62,23 @@ class Installer(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((self.data / "client" / "qq").is_file())
 
     async def test_nas_source_copies_verified_file(self):
+        await self.assert_nas_source_can_install()
+
+    @unittest.skipUnless(hasattr(os, "O_PATH") and os.geteuid() != 0,
+                         "requires Linux and non-root directory permissions")
+    async def test_nas_source_under_search_only_ancestor(self):
+        ancestor = self.share.parent
+        self.addCleanup(ancestor.chmod, 0o700)
+        ancestor.chmod(0o600)
+        async with self.http.get(self.lookup, params={"file": str(self.archive)}, headers=self.headers) as r:
+            self.assertEqual(r.status, 400)
+            self.assertIn("无法经过上级目录", (await r.json())["error"])
+        ancestor.chmod(0o300)
+        with self.assertRaises(PermissionError):
+            os.listdir(ancestor)
+        await self.assert_nas_source_can_install()
+
+    async def assert_nas_source_can_install(self):
         async with self.http.get(self.lookup, params={"file": str(self.archive)}, headers=self.headers) as r:
             self.assertEqual(r.status, 200)
             selected = await r.json()

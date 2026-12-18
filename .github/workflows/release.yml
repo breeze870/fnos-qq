@@ -92,4 +92,4 @@ jobs:
           gh release create "$tag" *.fpk *.sha256 \
             --repo "$GITHUB_REPOSITORY" "${target[@]}" \
             --title "QQ $tag" \
-            --notes "适用于 x86-64 飞牛 NAS。修复修改授权目录后 QQ 未刷新权限，以及原生选择器返回已授权目录别名时误报未授权。卸载时可选择删除本地数据，默认保留。fnOS 实机界面待验证。"
+            --notes "适用于 x86-64 飞牛 NAS。修复「从 NAS 选择」在上级目录可通行但不可列出时误报文件不可用的问题。应用仍只能读取已授权的安装包。卸载时可选择删除本地数据，默认保留。fnOS 实机界面待验证。"

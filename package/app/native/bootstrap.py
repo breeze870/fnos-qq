@@ -90,7 +90,16 @@ async def nas_listing(req):
         result = await asyncio.to_thread(inspect_absolute, req.query.get("file"))
         return web.json_response(result, headers={"Cache-Control": "no-store"})
     except (ValueError, OSError) as error:
-        message = str(error) if isinstance(error, ValueError) else "文件不可用，请检查路径和 QQ 的读取权限。"
+        if isinstance(error, ValueError):
+            message = str(error)
+        elif isinstance(error, PermissionError):
+            message = "QQ 无法读取所选文件或无法经过上级目录，请检查飞牛中的访问权限。"
+        elif isinstance(error, FileNotFoundError):
+            message = "所选文件或上级目录已不存在，请重新选择。"
+        elif isinstance(error, NotADirectoryError):
+            message = "所选路径包含不可用目录或链接，请选择安装包所在的实际目录。"
+        else:
+            message = "NAS 无法访问所选文件，请重新选择。"
         return web.json_response({"error": message}, status=400, headers={"Cache-Control": "no-store"})
 
 
