@@ -1,4 +1,5 @@
 """Installer validation with a synthetic Debian package, without touching live data."""
+import asyncio
 from importlib import import_module
 import os
 from pathlib import Path
@@ -48,7 +49,11 @@ class Installer(unittest.IsolatedAsyncioTestCase):
         base = self.bootstrap.BASE
         self.lookup = base + "/nas-files"
         self.transfer = base + "/setup-transfer"
+        self.submit = base + "/setup-nas-install"
+        self.status = base + "/setup-status"
         app.router.add_get(self.lookup, self.bootstrap.nas_listing)
+        app.router.add_get(self.status, self.bootstrap.status)
+        app.router.add_post(self.submit, self.bootstrap.nas_install)
         app.router.add_get(self.transfer, self.bootstrap.transfer)
         app.router.add_get(base + "/picker-result", self.bootstrap.picker_result)
         self.http = TestClient(TestServer(app))
@@ -83,19 +88,78 @@ class Installer(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r.status, 200)
             selected = await r.json()
         self.assertEqual(selected["name"], self.archive.name)
-        async with self.http.ws_connect(self.transfer, headers=self.headers) as ws:
-            await ws.send_json(dict(op="nas", nonce=self.bootstrap.NONCE,
-                                    root=selected["root"], path=selected["path"]))
-            self.assertEqual(await ws.receive_json(), {"done": True})
+        await self.submit_nas(selected)
+        await self.wait_for_install()
         self.assert_installed()
+
+    def nas_request(self, selected):
+        return dict(nonce=self.bootstrap.NONCE, root=selected["root"], path=selected["path"])
+
+    async def submit_nas(self, selected):
+        async with self.http.post(self.submit, json=self.nas_request(selected), headers=self.headers) as r:
+            self.assertEqual(r.status, 202)
+            self.assertEqual(await r.json(), {"accepted": True})
+
+    async def wait_for_install(self, expect_ready=True):
+        for _ in range(100):
+            async with self.http.get(self.status, headers=self.headers) as r:
+                state = await r.json()
+            if not state["busy"]:
+                self.assertEqual(state["ready"], expect_ready, state)
+                self.assertEqual(state["error"], not expect_ready, state)
+                return state
+            await asyncio.sleep(0.05)
+        self.fail("installation did not finish")
+
+    async def test_nas_job_survives_client_close_and_rejects_duplicate(self):
+        gate = asyncio.Event()
+        begin = asyncio.Event()
+        original = self.bootstrap.finish
+
+        async def delayed(path):
+            begin.set()
+            await gate.wait()
+            await original(path)
+
+        selected = dict(root="0", path=self.archive.name)
+        with patch.object(self.bootstrap, "finish", delayed):
+            try:
+                async with self.http.session.post(
+                    self.http.make_url(self.submit), json=self.nas_request(selected),
+                    headers={**self.headers, "Connection": "close"},
+                ) as r:
+                    self.assertEqual(r.status, 202)
+                    self.assertEqual(await r.json(), {"accepted": True})
+                await asyncio.wait_for(begin.wait(), 5)
+                async with self.http.post(self.submit, json=self.nas_request(selected), headers=self.headers) as r:
+                    self.assertEqual(r.status, 409)
+            finally:
+                gate.set()
+                if self.bootstrap.installation_task:
+                    await asyncio.wait_for(self.bootstrap.installation_task, 5)
+        await self.wait_for_install()
+        self.assert_installed()
+
+    async def wire_upload(self, ws):
+        await ws.send_json(dict(op="upload", nonce=self.bootstrap.NONCE, size=len(self.payload)))
+        self.assertEqual(await ws.receive_json(), {"next": True})
 
     async def test_computer_upload_uses_same_validation(self):
         async with self.http.ws_connect(self.transfer, headers=self.headers) as ws:
-            await ws.send_json(dict(op="upload", nonce=self.bootstrap.NONCE, size=len(self.payload)))
-            self.assertEqual(await ws.receive_json(), {"next": True})
+            await self.wire_upload(ws)
             await ws.send_bytes(self.payload)
-            self.assertEqual(await ws.receive_json(), {"done": True})
+            self.assertEqual(await ws.receive_json(), {"accepted": True})
+        await self.wait_for_install()
         self.assert_installed()
+
+    async def test_computer_upload_can_retry_after_disconnect(self):
+        async with self.http.ws_connect(self.transfer, headers=self.headers) as ws:
+            await self.wire_upload(ws)
+            await ws.send_bytes(self.payload[:10])
+        state = await self.wait_for_install(expect_ready=False)
+        self.assertIn("没有传完整", state["message"])
+        self.assertFalse((self.data / "installer" / "upload.part").exists())
+        await self.test_computer_upload_uses_same_validation()
 
     async def test_outside_paths_and_symlinks_are_rejected(self):
         outside = self.data / "outside.deb"
@@ -107,9 +171,13 @@ class Installer(unittest.IsolatedAsyncioTestCase):
         for path in (outside, symlink):
             async with self.http.get(self.lookup, params={"file": str(path)}, headers=self.headers) as r:
                 self.assertEqual(r.status, 400)
-        async with self.http.ws_connect(self.transfer, headers=self.headers) as ws:
-            await ws.send_json(dict(op="nas", nonce=self.bootstrap.NONCE, root="0", path=symlink.name))
-            self.assertIn("error", await ws.receive_json())
+        denied = self.nas_request(dict(root="0", path=symlink.name))
+        async with self.http.post(self.submit, json=denied) as r:
+            self.assertEqual(r.status, 403)
+        async with self.http.post(self.submit, json={**denied, "nonce": "bad"}, headers=self.headers) as r:
+            self.assertEqual(r.status, 403)
+        await self.submit_nas(dict(root="0", path=symlink.name))
+        await self.wait_for_install(expect_ready=False)
         self.assertFalse((self.data / "client").exists())
 
     async def test_authorized_alias_can_install_and_revoked_alias_cannot(self):
@@ -125,12 +193,19 @@ class Installer(unittest.IsolatedAsyncioTestCase):
             async with self.http.get(self.lookup, params={"file": requested}, headers=self.headers) as r:
                 self.assertEqual(r.status, 200)
                 selected = await r.json()
-            async with self.http.ws_connect(self.transfer, headers=self.headers) as ws:
-                await ws.send_json(dict(op="nas", nonce=self.bootstrap.NONCE,
-                                        root=selected["root"], path=selected["path"]))
-                self.assertEqual(await ws.receive_json(), {"done": True})
+            await self.submit_nas(selected)
+            await self.wait_for_install()
             self.assert_installed()
             alias.unlink()
             alias.symlink_to(self.data, target_is_directory=True)
             async with self.http.get(self.lookup, params={"file": requested}, headers=self.headers) as r:
                 self.assertEqual(r.status, 400)
+
+    def test_setup_labels_and_sidebar(self):
+        setup = (NATIVE / "setup.html").read_text()
+        self.assertIn("<h1>初始化 QQ</h1>", setup)
+        self.assertNotIn('<header class="appbar">', setup)
+        self.assertIn('<strong id="nativeTitle">选择安装包</strong>', setup)
+        desktop = (NATIVE / "index.html").read_text()
+        self.assertIn('<aside class="rail"><nav class="accounts" aria-label="账号"></nav></aside>', desktop)
+        self.assertIn('<div class="actions"><button class="stop" id="add"', desktop)

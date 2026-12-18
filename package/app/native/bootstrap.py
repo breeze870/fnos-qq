@@ -1,5 +1,7 @@
 import asyncio
 import contextlib
+import errno
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -17,8 +19,8 @@ DATA = Path(os.environ["TRIM_PKGVAR"]).resolve()
 CACHE = DATA / "installer"
 SOCKET = Path(os.environ["TRIM_APPDEST"]) / "app.sock"
 NONCE = secrets.token_hex(24)
-state = dict(message="请选择 Linux QQ 安装包。", busy=False, ready=False)
-lock = asyncio.Lock()
+state = dict(message="请选择 Linux QQ 安装包。", busy=False, ready=False, error=False)
+installation_task = None
 ready = asyncio.Event()
 
 
@@ -48,22 +50,53 @@ def install(deb):
 async def finish(path):
     state["message"]="正在校验架构并解包…"
     await asyncio.to_thread(install,path)
-    if path != CACHE/"linuxqq.deb": path.replace(CACHE/"linuxqq.deb")
+    if path != CACHE / "linuxqq.deb":
+        try:
+            path.replace(CACHE / "linuxqq.deb")
+        except OSError:
+            logging.warning("QQ installed, but installer cache could not be saved")
     state.update(ready=True,message="安装完成，正在打开 QQ…")
     ready.set()
 
 
+def failure(error):
+    if isinstance(error, ValueError):
+        return str(error)
+    logging.warning("QQ installer failed: %s", type(error).__name__)
+    if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+        return "NAS 空间不足，请释放空间后重试。"
+    return "文件解析或上传失败，请检查安装包后重试。"
+
+
+async def install_in_background(path, selected=None):
+    try:
+        if selected is not None:
+            try:
+                await asyncio.to_thread(copy_archive, selected.get("root"), selected.get("path"), path)
+            except OSError as error:
+                if error.errno == errno.ENOSPC:
+                    raise
+                raise ValueError("无法读取 NAS 文件，请检查文件和读取权限。") from error
+        await finish(path)
+    except Exception as error:
+        state.update(message=failure(error), error=True)
+    finally:
+        if path != CACHE / "linuxqq.deb":
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+        state["busy"] = False
+
+
+def start_background(path, selected=None):
+    global installation_task
+    installation_task = asyncio.create_task(install_in_background(path, selected))
+
+
 async def initial():
     cached = CACHE / "linuxqq.deb"
-    async with lock:
-        if cached.is_file() and not ready.is_set():
-            state.update(busy=True, message="正在载入上次选择的安装包…")
-            try:
-                await finish(cached)
-            except Exception:
-                state["message"] = "缓存文件无法使用，请重新选择 amd64 安装包。"
-            finally:
-                state["busy"] = False
+    if cached.is_file() and not state["busy"] and not ready.is_set():
+        state.update(busy=True, error=False, message="正在载入上次选择的安装包…")
+        await install_in_background(cached)
 
 
 @web.middleware
@@ -103,48 +136,79 @@ async def nas_listing(req):
         return web.json_response({"error": message}, status=400, headers={"Cache-Control": "no-store"})
 
 
-async def transfer(req):
-    ws=web.WebSocketResponse(max_msg_size=600*1024)
-    await ws.prepare(req)
+def authorized(data):
+    return (isinstance(data, dict) and isinstance(data.get("nonce"), str)
+            and data["nonce"].isascii() and secrets.compare_digest(data["nonce"], NONCE))
+
+
+async def nas_install(req):
     try:
-        data=await asyncio.wait_for(ws.receive_json(),10)
-        if not isinstance(data,dict) or not secrets.compare_digest(str(data.get("nonce","")),NONCE):
-            await ws.close(code=1008); return ws
-        if lock.locked() or ready.is_set(): raise ValueError("已有安装任务，请稍候")
-        async with lock:
-            path = CACHE / "upload.part"
-            state["busy"] = True
-            try:
-                if data.get("op") == "nas":
-                    state["message"] = "正在读取 NAS 安装包…"
-                    try:
-                        await asyncio.to_thread(copy_archive, data.get("root"), data.get("path"), path)
-                    except OSError as error:
-                        raise ValueError("无法读取 NAS 文件，请检查文件和读取权限。") from error
-                elif data.get("op") == "upload":
-                    size = data.get("size")
-                    if type(size) != int or not 0 < size <= LIMIT:
-                        raise ValueError("请选择 512 MiB 以内的 .deb 文件")
-                    state["message"] = "正在接收本地文件…"
-                    with path.open("wb") as out:
-                        while size:
-                            await ws.send_json({"next": True})
-                            msg = await asyncio.wait_for(ws.receive(), 60)
-                            if msg.type != WSMsgType.BINARY or not 0 < len(msg.data) <= size:
-                                raise ValueError("上传不完整，请重试")
-                            out.write(msg.data)
-                            size -= len(msg.data)
-                else:
-                    raise ValueError("请选择安装包来源")
-                await finish(path)
-            finally:
-                path.unlink(missing_ok=True);state["busy"]=False
-            await ws.send_json({"done":True})
-    except Exception as e:
-        reason=str(e) if isinstance(e,ValueError) else "文件解析或上传失败，请检查安装包后重试。"
-        if not state["busy"]: state["message"]=reason
-        with contextlib.suppress(ConnectionError): await ws.send_json({"error":reason})
-    finally: await ws.close()
+        data = await req.json()
+    except (ValueError, UnicodeError):
+        raise web.HTTPBadRequest() from None
+    if not authorized(data):
+        raise web.HTTPForbidden()
+    if state["busy"] or ready.is_set():
+        return web.json_response({"error": "已有安装任务，请稍候。"}, status=409)
+    # No archive bytes pass through the browser. Reserve the only slot before
+    # returning 202, and keep processing when the browser closes or reconnects.
+    state.update(busy=True, error=False, message="正在读取 NAS 安装包…")
+    start_background(CACHE / "upload.part", data)
+    return web.json_response({"accepted": True}, status=202)
+
+
+async def transfer(req):
+    ws = web.WebSocketResponse(max_msg_size=600*1024, heartbeat=20)
+    await ws.prepare(req)
+    reserved = False
+    background = False
+    path = CACHE / "upload.part"
+    try:
+        data = await asyncio.wait_for(ws.receive_json(), 10)
+        if not authorized(data):
+            await ws.close(code=1008)
+            return ws
+        if state["busy"] or ready.is_set():
+            await ws.send_json({"error": "已有安装任务，请稍候。"})
+            return ws
+        if data.get("op") != "upload":
+            await ws.send_json({"error": "请选择电脑端安装包。"})
+            return ws
+        size = data.get("size")
+        if type(size) != int or not 0 < size <= LIMIT:
+            await ws.send_json({"error": "请选择 512 MiB 以内的 .deb 文件"})
+            return ws
+        state.update(busy=True, error=False, message="正在接收本地文件…")
+        reserved = True
+        with path.open("wb") as out:
+            while size:
+                await ws.send_json({"next": True})
+                msg = await asyncio.wait_for(ws.receive(), 60)
+                if msg.type != WSMsgType.BINARY or not 0 < len(msg.data) <= size:
+                    raise ValueError("电脑安装包没有传完整，请重新上传。")
+                out.write(msg.data)
+                size -= len(msg.data)
+        state["message"] = "上传完成，正在校验安装包…"
+        start_background(path)
+        background = True
+        await ws.send_json({"accepted": True})
+    except Exception as error:
+        if isinstance(error, (ConnectionError, asyncio.TimeoutError)):
+            error = ValueError("电脑安装包没有传完整，请重新上传。")
+        if not background:
+            reason = failure(error)
+            if reserved:
+                state.update(message=reason, error=True)
+            with contextlib.suppress(ConnectionError):
+                await ws.send_json({"error": reason})
+    finally:
+        if reserved and not background:
+            if not state["error"]:
+                state.update(message="电脑安装包没有传完整，请重新上传。", error=True)
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+            state["busy"] = False
+        await ws.close()
     return ws
 
 
@@ -153,7 +217,7 @@ async def main():
         return
     CACHE.mkdir(mode=0o700, exist_ok=True)
     app=web.Application(middlewares=[guard])
-    app.add_routes([web.get(BASE+"/",page),web.get(BASE+"/setup-status",status),web.get(BASE+"/picker-result",picker_result),web.get(BASE+"/nas-files",nas_listing),web.get(BASE+"/setup-transfer",transfer)])
+    app.add_routes([web.get(BASE+"/",page),web.get(BASE+"/setup-status",status),web.get(BASE+"/picker-result",picker_result),web.get(BASE+"/nas-files",nas_listing),web.post(BASE+"/setup-nas-install",nas_install),web.get(BASE+"/setup-transfer",transfer)])
     runner=web.AppRunner(app)
     await runner.setup()
     SOCKET.unlink(missing_ok=True)
@@ -161,7 +225,9 @@ async def main():
     job=asyncio.create_task(initial())
     await ready.wait()
     await asyncio.sleep(1)
-    job.cancel()
+    await job
+    if installation_task is not None:
+        await installation_task
     await runner.cleanup()
 
 
