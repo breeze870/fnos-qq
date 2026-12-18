@@ -1,0 +1,29 @@
+[
+  {
+    "stepTitle": "卸载 QQ",
+    "items": [
+      {
+        "type": "radio",
+        "field": "wizard_data_action",
+        "label": "本地数据处理",
+        "initValue": "keep",
+        "options": [
+          {
+            "label": "保留本地数据（推荐）",
+            "value": "keep"
+          },
+          {
+            "label": "删除本地登录信息、缓存和应用内安装包",
+            "value": "delete"
+          }
+        ],
+        "rules": [
+          {
+            "required": true,
+            "message": "请选择是否保留 QQ 本地数据"
+          }
+        ]
+      }
+    ]
+  }
+]

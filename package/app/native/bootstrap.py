@@ -9,12 +9,13 @@ import tempfile
 
 from aiohttp import WSMsgType, web
 
+from nas_files import LIMIT, inspect_absolute, copy_archive
+
 BASE = "/app/fnos-qq"
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ["TRIM_PKGVAR"]).resolve()
 CACHE = DATA / "installer"
 SOCKET = Path(os.environ["TRIM_APPDEST"]) / "app.sock"
-LIMIT = 512 * 1024 * 1024
 NONCE = secrets.token_hex(24)
 state = dict(message="请选择 Linux QQ 安装包。", busy=False, ready=False)
 lock = asyncio.Lock()
@@ -75,8 +76,22 @@ async def page(req):
     return web.Response(text=(HERE/"setup.html").read_text().replace("__NONCE__",NONCE),content_type="text/html",headers={"Cache-Control":"no-store"})
 
 
+async def picker_result(req):
+    return web.Response(text=(HERE / "picker-result.html").read_text(), content_type="text/html",
+                        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+
 async def status(req):
     return web.json_response(state,headers={"Cache-Control":"no-store"})
+
+
+async def nas_listing(req):
+    try:
+        result = await asyncio.to_thread(inspect_absolute, req.query.get("file"))
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+    except (ValueError, OSError) as error:
+        message = str(error) if isinstance(error, ValueError) else "文件不可用，请检查路径和 QQ 的读取权限。"
+        return web.json_response({"error": message}, status=400, headers={"Cache-Control": "no-store"})
 
 
 async def transfer(req):
@@ -88,20 +103,30 @@ async def transfer(req):
             await ws.close(code=1008); return ws
         if lock.locked() or ready.is_set(): raise ValueError("已有安装任务，请稍候")
         async with lock:
-            if data.get("op") != "upload":
-                raise ValueError("请选择本地安装包")
-            size=data.get("size")
-            if type(size)!=int or not 0<size<=LIMIT: raise ValueError("请选择 512 MiB 以内的 .deb 文件")
-            state.update(busy=True,message="正在接收本地文件…")
-            path=CACHE/"upload.part"
+            path = CACHE / "upload.part"
+            state["busy"] = True
             try:
-                with path.open("wb") as out:
-                    while size:
-                        await ws.send_json({"next":True})
-                        msg=await asyncio.wait_for(ws.receive(),60)
-                        if msg.type!=WSMsgType.BINARY or not 0<len(msg.data)<=size:
-                            raise ValueError("上传不完整，请重试")
-                        out.write(msg.data);size-=len(msg.data)
+                if data.get("op") == "nas":
+                    state["message"] = "正在读取 NAS 安装包…"
+                    try:
+                        await asyncio.to_thread(copy_archive, data.get("root"), data.get("path"), path)
+                    except OSError as error:
+                        raise ValueError("无法读取 NAS 文件，请检查文件和读取权限。") from error
+                elif data.get("op") == "upload":
+                    size = data.get("size")
+                    if type(size) != int or not 0 < size <= LIMIT:
+                        raise ValueError("请选择 512 MiB 以内的 .deb 文件")
+                    state["message"] = "正在接收本地文件…"
+                    with path.open("wb") as out:
+                        while size:
+                            await ws.send_json({"next": True})
+                            msg = await asyncio.wait_for(ws.receive(), 60)
+                            if msg.type != WSMsgType.BINARY or not 0 < len(msg.data) <= size:
+                                raise ValueError("上传不完整，请重试")
+                            out.write(msg.data)
+                            size -= len(msg.data)
+                else:
+                    raise ValueError("请选择安装包来源")
                 await finish(path)
             finally:
                 path.unlink(missing_ok=True);state["busy"]=False
@@ -119,7 +144,7 @@ async def main():
         return
     CACHE.mkdir(mode=0o700, exist_ok=True)
     app=web.Application(middlewares=[guard])
-    app.add_routes([web.get(BASE+"/",page),web.get(BASE+"/setup-status",status),web.get(BASE+"/setup-transfer",transfer)])
+    app.add_routes([web.get(BASE+"/",page),web.get(BASE+"/setup-status",status),web.get(BASE+"/picker-result",picker_result),web.get(BASE+"/nas-files",nas_listing),web.get(BASE+"/setup-transfer",transfer)])
     runner=web.AppRunner(app)
     await runner.setup()
     SOCKET.unlink(missing_ok=True)

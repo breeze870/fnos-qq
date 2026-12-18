@@ -1,5 +1,14 @@
 #!/bin/bash
-
-### This script is called after the user uninstalls the application.
-
-exit 0
+set -euo pipefail
+# Missing, cancelled or unrecognized answers never delete anything.
+[[ "${wizard_data_action:-keep}" == delete ]] || exit 0
+[[ "${TRIM_APPNAME:-}" == fnos-qq ]] || exit 1
+data=$(realpath -e -- "${TRIM_PKGVAR:?}")
+case "$data" in
+    /*/@appdata/fnos-qq) ;;
+    *) echo "Refusing to delete data outside fnos-qq app data" >&2; exit 1 ;;
+esac
+[[ -d "$data" ]] || exit 1
+# Never delete the framework directory or the source archive in NAS shares.
+rm -rf --one-file-system -- "$data/profiles" "$data/client" "$data/installer"
+rm -f -- "$data/native.log" "$data/service.pid"

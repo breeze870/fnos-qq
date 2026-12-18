@@ -1,35 +1,107 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>QQ</title><style>{{SCREEN_CSS}}</style></head><body class="bay"><main class="installer"><header class="appbar"><div class="brand"><img src="{{PENGUIN_URI}}" alt=""><b>QQ</b></div><span>应用安装</span></header><div class="setup-layout"><div class="illustration" aria-hidden="true"><img alt="" src="{{PENGUIN_URI}}"></div><div class="form"><h1>安装 QQ</h1><p class="hint">选择 Linux QQ 的 amd64 安装包。</p><label class="file"><span class="file-icon"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 14h6M9 17h4"/></svg></span><span><b id="filename">选择安装包</b><small>.deb 文件 · 最大 512 MiB</small></span><input id="file" type="file" accept=".deb" aria-label="选择安装包"></label><button class="primary" id="install" disabled>开始安装</button><output class="status" id="status" aria-live="polite"></output></div></div></main><script>const base = '/app/fnos-qq';
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>QQ</title><style>{{SCREEN_CSS}}</style></head><body class="bay"><main class="installer"><header class="appbar"><div class="brand"><img src="{{PENGUIN_URI}}" alt=""><b>QQ</b></div><span>应用安装</span></header><div class="setup-layout"><div class="illustration" aria-hidden="true"><img alt="" src="{{PENGUIN_URI}}"></div><div class="form"><h1>安装 QQ</h1><p class="hint">请选择腾讯官方 Linux QQ 的 amd64 .deb 安装包（最大 512 MiB）。</p>
+<div class="install-sources">
+<button type="button" class="install-source" id="nativeOpen" aria-haspopup="dialog">从 NAS 选择</button>
+<button type="button" class="install-source" id="computerOpen">从电脑选择</button>
+</div>
+<input id="file" type="file" accept=".deb" hidden>
+<dialog id="nativePicker" class="native-picker" aria-labelledby="nativeTitle"><div class="picker-head"><strong id="nativeTitle">飞牛文件管理 · 选择安装包</strong><button type="button" id="nativeClose">关闭</button></div><iframe id="nativeFrame" title="飞牛原生文件选择器" referrerpolicy="no-referrer"></iframe></dialog>
+<button class="primary" id="install" disabled>开始安装</button><output class="status" id="status" aria-live="polite"></output></div></div></main><script>const base = '/app/fnos-qq';
 const file = document.querySelector('#file');
-const nameBox = document.querySelector('#filename');
+const computerOpen = document.querySelector('#computerOpen');
 const button = document.querySelector('#install');
 const statusBox = document.querySelector('#status');
-let sending = false, serverBusy = false, valid = false;
+const nativeOpen = document.querySelector('#nativeOpen');
+const nativePicker = document.querySelector('#nativePicker');
+const nativeFrame = document.querySelector('#nativeFrame');
+const nativeClose = document.querySelector('#nativeClose');
+let nativeState = '', nativeSequence = 0;
+const maxBytes = 512 * 1024 * 1024;
+let sending = false, serverBusy = false, valid = false, source = null;
 function updateControls() {
-  file.disabled = sending || serverBusy;
+  file.disabled = computerOpen.disabled = nativeOpen.disabled = sending || serverBusy;
   button.disabled = file.disabled || !valid;
 }
+computerOpen.onclick = () => {
+  nativeSequence++;
+  file.value = '';
+  file.click();
+};
 file.onchange = () => {
+  nativeSequence++;
   const selected = file.files[0];
-  valid = selected && /\.deb$/i.test(selected.name) && selected.size > 0 && selected.size <= 512 * 1024 * 1024;
-  nameBox.textContent = selected?.name || '选择安装包';
-  statusBox.textContent = selected && !valid ? '请选择 512 MiB 以内的 .deb 文件。' : '';
+  if (!selected) return;
+  source = {op:'upload', file:selected};
+  valid = /\.deb$/i.test(selected.name) && selected.size > 0 && selected.size <= maxBytes;
+  statusBox.textContent = valid ? '已选电脑安装包 · ' + selected.name : '请选择 512 MiB 以内的 .deb 文件。';
   updateControls();
 };
+function chooseNas({root, path, name, size}) {
+  if (sending || serverBusy || !Number.isSafeInteger(size) || size <= 0 || size > maxBytes) return;
+  source = {op:'nas', root, path};
+  valid = true;
+  file.value = '';
+  statusBox.textContent = '已选 NAS 安装包 · ' + name;
+  updateControls();
+  nativeOpen.focus();
+}
+function closeNative() {
+  nativeState = '';
+  nativeSequence++;
+  if (nativePicker.open) nativePicker.close();
+  nativeFrame.removeAttribute('src');
+}
+nativeOpen.onclick = () => {
+  if (sending || serverBusy) return;
+  nativeSequence++;
+  nativeState = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2,'0')).join('');
+  const redirectUri = new URL(base + '/picker-result', location.origin).href;
+  const params = new URLSearchParams({appName:'fnos-qq', redirectUri, state:nativeState,
+    directory:'false', accept:'.deb', title:'选择 QQ 安装包'});
+  nativeFrame.src = '/app-auth/pick-file?' + params;
+  if (!nativePicker.open) nativePicker.showModal();
+};
+nativeClose.onclick = closeNative;
+nativePicker.oncancel = event => { event.preventDefault(); closeNative(); };
+window.addEventListener('message', async event => {
+  const result = event.data;
+  if (!nativeState || event.origin !== location.origin || event.source !== nativeFrame.contentWindow ||
+      !result || result.type !== 'fnos-qq:picker' || result.state !== nativeState) return;
+  closeNative();
+  if (sending || serverBusy || result.status === 'cancel') return;
+  if (result.status !== 'success' || !Array.isArray(result.paths) || result.paths.length !== 1 ||
+      typeof result.paths[0] !== 'string' || !/\.deb$/i.test(result.paths[0])) {
+    statusBox.textContent = '请选择一个 .deb 安装包。';
+    return;
+  }
+  const serial = nativeSequence;
+  statusBox.textContent = '正在检查 NAS 文件…';
+  try {
+    const res = await fetch(base + '/nas-files?' + new URLSearchParams({file:result.paths[0]}), {cache:'no-store'});
+    const entry = await res.json();
+    if (!res.ok) throw Error(entry.error || '无法读取文件');
+    if (serial === nativeSequence) chooseNas(entry);
+  } catch (error) {
+    if (serial === nativeSequence) statusBox.textContent = error.message + ' 可给 QQ 授权该目录后重开应用，或使用电脑上传。';
+  }
+});
 function transfer(selected) {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + base + '/setup-transfer');
     let offset = 0;
-    ws.onopen = () => ws.send(JSON.stringify({op:'upload', nonce:'__NONCE__', size:selected.size}));
+    ws.onopen = () => {
+      const request = selected.op === 'nas' ? selected : {op:'upload', size:selected.file.size};
+      ws.send(JSON.stringify({...request, nonce:'__NONCE__'}));
+    };
     ws.onmessage = async event => {
       try {
         const msg = JSON.parse(event.data);
         if (msg.error) throw Error(msg.error);
         if (msg.done) { resolve(); ws.close(); return; }
         if (msg.next) {
-          const chunk = selected.slice(offset, offset + 512 * 1024);
+          const chunk = selected.file.slice(offset, offset + 512 * 1024);
           ws.send(await chunk.arrayBuffer());
           offset += chunk.size;
-          statusBox.textContent = offset === selected.size ? '正在校验安装包…' : '正在上传 ' + Math.floor(offset / selected.size * 100) + '%';
+          statusBox.textContent = offset === selected.file.size ? '正在校验安装包…' : '正在上传 ' + Math.floor(offset / selected.file.size * 100) + '%';
         }
       } catch (error) { reject(error); ws.close(); }
     };
@@ -40,9 +112,10 @@ function transfer(selected) {
 function refreshStatusText(text) { statusBox.textContent = text; }
 button.onclick = async () => {
   if (button.disabled) return;
-  sending = true; updateControls();
+  nativeSequence++; sending = true; updateControls();
+  if (source.op === 'nas') statusBox.textContent = '正在读取 NAS 安装包…';
   try {
-    await transfer(file.files[0]);
+    await transfer(source);
     statusBox.textContent = '安装完成，正在打开 QQ…';
   } catch (error) {
     statusBox.textContent = error.message;
@@ -56,7 +129,7 @@ async function poll() {
     const state = await response.json();
     serverBusy = state.busy || state.ready;
     updateControls();
-    if (!sending && (serverBusy || (!file.files.length && !state.message.startsWith('请选择')))) refreshStatusText(state.message);
+    if (!sending && (serverBusy || (!source && !state.message.startsWith('请选择')))) refreshStatusText(state.message);
   } catch { /* The web service changes while the desktop starts. */ }
 }
 poll(); setInterval(poll, 1400);

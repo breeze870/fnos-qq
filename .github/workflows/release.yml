@@ -33,6 +33,12 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Test package installer and uninstall
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/test-venv"
+          "$RUNNER_TEMP/test-venv/bin/pip" install aiohttp==3.11.18
+          "$RUNNER_TEMP/test-venv/bin/python" -m unittest discover -s tests -v
       - name: Build with fnpack 1.2.3
         shell: bash
         run: |
@@ -44,6 +50,7 @@ jobs:
           python3 scripts/build.py --fnpack "$RUNNER_TEMP/fnpack"
           cd dist
           sha256sum -c *.sha256
+          tar -xOf *.fpk wizard/uninstall | python3 -m json.tool >/dev/null
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fnos-qq-${{ steps.manifest.outputs.version }}-amd64
@@ -85,4 +92,4 @@ jobs:
           gh release create "$tag" *.fpk *.sha256 \
             --repo "$GITHUB_REPOSITORY" "${target[@]}" \
             --title "QQ $tag" \
-            --notes "适用于 x86-64 飞牛 NAS。手动安装 FPK 后，在 QQ 中选择腾讯 Linux QQ 的 amd64 .deb。"
+            --notes "适用于 x86-64 飞牛 NAS。首次安装可使用飞牛原生文件选择器或从电脑上传 QQ 的 amd64 .deb。卸载时可选择删除本地数据，默认保留。fnOS 实机界面待验证。"

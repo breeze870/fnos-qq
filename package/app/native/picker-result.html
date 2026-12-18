@@ -1,0 +1,17 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>返回 QQ</title>
+<p>正在返回 QQ…</p>
+<script>
+const q = new URLSearchParams(location.search);
+let status = q.get('status');
+if (['ok','1','true'].includes(status)) status = 'success';
+let paths = [];
+if (status === 'success' && (q.get('appName') || 'fnos-qq') === 'fnos-qq') {
+  const raw = q.get('path') || '';
+  let value;
+  try { value = JSON.parse(raw); } catch { value = raw; }
+  paths = (Array.isArray(value) ? value : [value]).map(v =>
+    typeof v === 'string' ? v : (v && (v.path || v.filePath || v.fullPath))
+  ).filter(v => typeof v === 'string' && v.startsWith('/'));
+}
+if (parent !== window) parent.postMessage({type:'fnos-qq:picker', state:q.get('state'), status, paths}, location.origin);
+</script></html>
