@@ -7,18 +7,23 @@ import stat
 LIMIT = 512 * 1024 * 1024
 
 
-def granted_roots():
+def granted_roots(aliases=None):
     roots = []
     for variable in ("TRIM_DATA_SHARE_PATHS", "TRIM_DATA_ACCESSIBLE_PATHS"):
         for value in os.environ.get(variable, "").split(":"):
             if value and Path(value).is_absolute():
-                path = Path(value).resolve()
-                if path not in roots and path.is_dir():
-                    roots.append(path)
+                original = Path(value)
+                path = original.resolve()
+                if path.is_dir():
+                    if path not in roots:
+                        roots.append(path)
+                    if aliases is not None and original != path:
+                        aliases.setdefault(path, set()).add(original)
     return roots
 
 
-ROOTS = granted_roots()
+ROOT_ALIASES = {}
+ROOTS = granted_roots(ROOT_ALIASES)
 
 
 def parts(path):
@@ -55,10 +60,21 @@ def inspect_absolute(path):
     if not names or not names[-1].lower().endswith(".deb"):
         raise ValueError("请选择 .deb 安装包")
     for index, root in sorted(enumerate(ROOTS), key=lambda pair: -len(pair[1].parts)):
-        prefix = list(root.parts[1:])
-        if names[:len(prefix)] != prefix or len(names) == len(prefix):
+        # The picker can return the platform's original spelling of a granted
+        # path. Only match aliases actually provided by fnOS, and only while
+        # they still resolve to the original grant. Descendants remain nofollow.
+        candidates = [root]
+        for alias in ROOT_ALIASES.get(root, ()):
+            try:
+                if alias.resolve(strict=True) == root:
+                    candidates.append(alias)
+            except (OSError, RuntimeError):
+                continue
+        prefixes = [list(candidate.parts[1:]) for candidate in candidates]
+        matched = [prefix for prefix in prefixes if names[:len(prefix)] == prefix and len(names) > len(prefix)]
+        if not matched:
             continue
-        relative = names[len(prefix):]
+        relative = names[len(max(matched, key=len)):]
         with directory(str(index), relative[:-1]) as folder:
             info = os.stat(relative[-1], dir_fd=folder, follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= LIMIT:

@@ -1,5 +1,12 @@
 #!/bin/bash
-
-### This script is called after the user change environment variables in application setting page.
-
-exit 0
+# fnOS passes the updated directory grants to this lifecycle callback.
+# Leave stopped apps stopped, and never replace a running process if stopping failed.
+set -euo pipefail
+main="$(dirname -- "$0")/main"
+if "$main" status; then
+    "$main" stop
+    "$main" start
+else
+    rc=$?
+    [[ "$rc" == 3 ]] || exit "$rc"
+fi

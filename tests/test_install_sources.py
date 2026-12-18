@@ -94,3 +94,26 @@ class Installer(unittest.IsolatedAsyncioTestCase):
             await ws.send_json(dict(op="nas", nonce=self.bootstrap.NONCE, root="0", path=symlink.name))
             self.assertIn("error", await ws.receive_json())
         self.assertFalse((self.data / "client").exists())
+
+    async def test_authorized_alias_can_install_and_revoked_alias_cannot(self):
+        alias = self.share.parent / "mount-alias"
+        alias.symlink_to(self.share, target_is_directory=True)
+        requested = str(alias / self.archive.name)
+        async with self.http.get(self.lookup, params={"file": requested}, headers=self.headers) as r:
+            self.assertEqual(r.status, 400)
+        aliases = {}
+        with patch.dict(os.environ, {"TRIM_DATA_SHARE_PATHS": "", "TRIM_DATA_ACCESSIBLE_PATHS": str(alias)}):
+            self.assertEqual(files.granted_roots(aliases), [self.share])
+        with patch.object(files, "ROOT_ALIASES", aliases):
+            async with self.http.get(self.lookup, params={"file": requested}, headers=self.headers) as r:
+                self.assertEqual(r.status, 200)
+                selected = await r.json()
+            async with self.http.ws_connect(self.transfer, headers=self.headers) as ws:
+                await ws.send_json(dict(op="nas", nonce=self.bootstrap.NONCE,
+                                        root=selected["root"], path=selected["path"]))
+                self.assertEqual(await ws.receive_json(), {"done": True})
+            self.assert_installed()
+            alias.unlink()
+            alias.symlink_to(self.data, target_is_directory=True)
+            async with self.http.get(self.lookup, params={"file": requested}, headers=self.headers) as r:
+                self.assertEqual(r.status, 400)
